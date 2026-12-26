@@ -91,6 +91,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _haptics = true;
   bool _phoneWakeWord = false;
   bool _phoneMicrophone = false;
+  bool _phoneTranscription = false;
   bool _silenceBeeps = true;
   String? _wakeStartError;
   String? _wakeStopError;
@@ -143,6 +144,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final haptics = await _settingsService.loadHapticFeedback();
     final phoneWakeWord = await _settingsService.loadPhoneWakeWord();
     final phoneMicrophone = await _settingsService.loadPhoneMicrophone();
+    final phoneTranscription = await _settingsService.loadPhoneTranscription();
     final silenceBeeps = await _settingsService.loadSilenceBeeps();
     if (mounted) {
       setState(() {
@@ -150,6 +152,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _haptics = haptics;
         _phoneWakeWord = phoneWakeWord;
         _phoneMicrophone = phoneMicrophone;
+        _phoneTranscription = phoneTranscription;
         _silenceBeeps = silenceBeeps;
         _loaded = true;
       });
@@ -678,6 +681,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
                   const Divider(height: 40),
                   Text(
+                    strings.phoneTranscriptionTitle,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(strings.phoneTranscriptionSwitch),
+                    subtitle: Text(strings.phoneTranscriptionHelper),
+                    value: _phoneTranscription,
+                    onChanged: (value) {
+                      setState(() => _phoneTranscription = value);
+                      // come per le altre preferenze locali, ad applicarla e'
+                      // la schermata principale al ritorno (vedi
+                      // _loadLocalPreferences in HomeScreen)
+                      _settingsService.savePhoneTranscription(value);
+                    },
+                  ),
+
+                  const Divider(height: 40),
+                  Text(
                     strings.wakeWordTitle,
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
@@ -747,6 +769,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       onTapOutside: (_) =>
                           _applyWakePhrase(strings, start: false),
                     ),
+                  ],
+                  // Il riquadro con quello che ha sentito il riconoscitore
+                  // serve anche quando trascrive il telefono con l'attivazione
+                  // spenta: e' l'unico modo di vedere cio' che riconosce, e
+                  // senza non si capisce perche' una dettatura si fermi alla
+                  // prima parola. Resta aggiornato durante la dettatura.
+                  if (widget.client.wakeWordEnabled ||
+                      _phoneWakeWord ||
+                      _phoneTranscription) ...[
                     const SizedBox(height: 16),
                     Text(
                       strings.wakeHeardTitle,
@@ -764,7 +795,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         widget.client.wakeHeardOnPc,
                         strings,
                       ),
-                    if (_phoneWakeWord)
+                    if (_phoneWakeWord || _phoneTranscription)
                       _heardBox(
                         strings.wakeHeardFromPhone,
                         widget.wakeWord?.lastHeard ?? '',

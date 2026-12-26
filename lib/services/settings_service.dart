@@ -16,6 +16,7 @@ class SettingsService {
   static const _keyPinnedCert = 'pinned_cert_fingerprint';
   static const _keyPhoneWakeWord = 'phone_wake_word';
   static const _keyPhoneMicrophone = 'phone_microphone';
+  static const _keyPhoneTranscription = 'phone_transcription';
   static const _keySilenceBeeps = 'wake_silence_beeps';
 
   Future<ConnectionSettings> load() async {
@@ -112,6 +113,26 @@ class SettingsService {
   Future<void> savePhoneMicrophone(bool value) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_keyPhoneMicrophone, value);
+  }
+
+  /// Se a trascrivere la dettatura e' il telefono anche quando il PC ha una
+  /// scheda grafica libera. Serve quando la VRAM del PC e' occupata da
+  /// qualcos'altro (un LLM, un gioco): il telefono riconosce la voce e
+  /// consegna il testo gia' pronto, e la GPU resta libera del tutto. Il
+  /// costo e' una trascrizione un po' piu' grezza di quella di Whisper e
+  /// l'assenza del vocabolario (vedi home_screen.dart).
+  ///
+  /// E' una preferenza del singolo telefono, come [loadPhoneWakeWord].
+  /// Disattiva di default: con la GPU libera la trascrizione del PC resta la
+  /// piu' fedele.
+  Future<bool> loadPhoneTranscription() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_keyPhoneTranscription) ?? false;
+  }
+
+  Future<void> savePhoneTranscription(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyPhoneTranscription, value);
   }
 
   /// Se silenziare i segnali acustici del riconoscimento vocale mentre si

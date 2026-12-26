@@ -376,6 +376,27 @@ class Strings {
   String get phoneMicRecording =>
       _it ? 'Sta registrando dal telefono' : 'Recording from the phone';
 
+  // --- trascrizione sul telefono ---
+  String get phoneTranscriptionTitle =>
+      _it ? 'Trascrizione sul telefono' : 'Transcription on the phone';
+  String get phoneTranscriptionSwitch =>
+      _it ? 'Trascrivi col telefono' : 'Transcribe with the phone';
+  String get phoneTranscriptionHelper => _it
+      ? 'Il telefono riconosce la voce e consegna il testo gia\' pronto al '
+            'PC: la scheda grafica resta libera del tutto, ad esempio per '
+            'un LLM che le occupa la memoria. Il riconoscimento e\' '
+            'immediato, ma la trascrizione e\' un po\' piu\' grezza di '
+            'quella del PC e il vocabolario non si applica. Se e\' attivo '
+            'anche "Detta col microfono del telefono", vale questa scelta: '
+            'l\'audio non viene nemmeno piu\' inviato al PC.'
+      : 'The phone recognizes your voice and hands the finished text to the '
+            'PC: the graphics card stays completely free, for example for an '
+            'LLM that occupies its memory. Recognition is immediate, but the '
+            'transcription is a bit rougher than the PC\'s and the '
+            'vocabulary does not apply. If "Dictate with the phone mic" is '
+            'also on, this choice wins: the audio is not even sent to the PC '
+            'anymore.';
+
   // --- attivazione vocale ---
   String get wakeWordTitle => _it ? 'Attivazione vocale' : 'Voice activation';
   String get wakeWordIntro => _it

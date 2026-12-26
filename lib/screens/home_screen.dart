@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -27,6 +29,55 @@ const _cellOpacity = 0.82;
 /// Massima estensione di un pulsante in celle: stesso limite di
 /// BUTTON_MAX_SPAN in daemon.py, che e' comunque l'ultima parola.
 const _maxButtonSpan = 8;
+
+/// Se a trascrivere la dettatura in corso deve essere il telefono. Vale quando
+/// il PC e' lento (GPU non utilizzabile: Whisper impiega all'incirca il tempo
+/// reale, vedi [StenoClient.pcTranscriptionIsSlow]) OPPURE quando l'utente lo
+/// ha scelto dalle impostazioni — per esempio per lasciare libera la VRAM del
+/// PC, occupata da un LLM. In entrambi i casi, senza un riconoscitore
+/// disponibile sul telefono non c'e' niente con cui trascrivere, e la
+/// dettatura resta al PC anche se l'utente l'avesse voluta altrove.
+///
+/// Sta fuori da [_HomeScreenState] per poter essere provata senza la
+/// schermata: stesso motivo di AudioChunker (vedi phone_microphone.dart).
+bool phoneTranscriptionWanted({
+  required bool pcTranscriptionIsSlow,
+  required bool chosenByUser,
+  required bool recognizerUnavailable,
+}) => (pcTranscriptionIsSlow || chosenByUser) && !recognizerUnavailable;
+
+/// Tempo che una dettatura trascritta dal telefono ha per partire davvero
+/// sul PC: stesso ruolo dei cinque secondi di [_trackPhoneMicSession].
+const _phoneDictationGrace = Duration(seconds: 5);
+
+/// Se chiudere la raccolta di una dettatura trascritta dal telefono senza
+/// consegnare il testo. Fra la pressione del pulsante e il "recording" che
+/// torna indietro dal PC arriva ancora un messaggio della dettatura
+/// precedente (il risultato, il cambio di app attivo): chiudere al primo
+/// messaggio vecchio perderebbe quello che il riconoscitore ha gia' sentito
+/// — cosi' una dettatura poteva fermarsi alla prima parola. Si aspetta
+/// dunque uno di questi tre segnali:
+/// - la dettatura e' partita sul PC e poi si e' chiusa: il PC l'ha finita
+///   per conto suo (rete di sicurezza sulla durata, o un altro telefono);
+/// - la connessione e' caduta: il testo non ha nessuna destinazione;
+/// - [grace] e' passato senza che il PC apra la dettatura: il comando e'
+///   stato ignorato perche' il demone era occupato, e la raccolta non porta
+///   da nessuna parte.
+/// Sta fuori da [_HomeScreenState] per poter essere provata senza la
+/// schermata: stesso motivo di [phoneTranscriptionWanted].
+bool phoneDictationShouldClose({
+  required bool recording,
+  required bool started,
+  required bool disconnected,
+  required DateTime? tappedAt,
+  required Duration grace,
+  DateTime? now,
+}) {
+  if (recording) return false;
+  if (started || disconnected) return true;
+  if (tappedAt == null) return false;
+  return (now ?? DateTime.now()).difference(tappedAt) >= grace;
+}
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.client, required this.locale});
@@ -67,6 +118,10 @@ class _HomeScreenState extends State<HomeScreen> {
   /// trascrizione al PC. Serve quando il microfono del PC e' occupato da
   /// un'altra applicazione (vedi PhoneMicrophone).
   bool _phoneMicrophone = false;
+  /// Preferenza locale: a trascrivere e' il telefono anche con la GPU del PC
+  /// libera (vedi [phoneTranscriptionWanted]). Serve quando la VRAM e'
+  /// occupata da qualcos'altro, per esempio un LLM.
+  bool _phoneTranscription = false;
   late final PhoneMicrophone _phoneMic;
   /// true quando la dettatura per cui il microfono e' stato aperto e'
   /// davvero partita sul PC, e da quando il pulsante e' stato premuto:
@@ -74,6 +129,13 @@ class _HomeScreenState extends State<HomeScreen> {
   /// motivi (vedi [_trackPhoneMicSession]).
   bool _phoneMicStarted = false;
   DateTime? _phoneMicSince;
+  /// true quando la dettatura trascritta dal telefono e' davvero partita sul
+  /// PC, e da quando il pulsante e' stato premuto: stesso ruolo di
+  /// [_phoneMicStarted] e [_phoneMicSince], per gli stessi motivi (vedi
+  /// [phoneDictationShouldClose]).
+  bool _phoneDictationStarted = false;
+  DateTime? _phoneDictationSince;
+  Timer? _phoneDictationTimer;
   /// Ascolto della frase di attivazione col microfono del telefono. E'
   /// indipendente da quello del PC (config `wake_word_enabled` del demone):
   /// l'utente puo' tenerne acceso uno, l'altro o entrambi.
@@ -124,6 +186,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final haptics = await service.loadHapticFeedback();
     final phoneWakeWord = await service.loadPhoneWakeWord();
     final phoneMicrophone = await service.loadPhoneMicrophone();
+    final phoneTranscription = await service.loadPhoneTranscription();
     final silenceBeeps = await service.loadSilenceBeeps();
     if (!mounted) return;
     setState(() {
@@ -132,6 +195,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _haptics = haptics;
       _phoneWakeWord = phoneWakeWord;
       _phoneMicrophone = phoneMicrophone;
+      _phoneTranscription = phoneTranscription;
     });
     _wakeWord.silenceBeeps = silenceBeeps;
     _syncWakeWordListening();
@@ -239,6 +303,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _wakeWord.removeListener(_onLocaleChanged);
     _wakeWord.dispose();
     _phoneMic.dispose();
+    _phoneDictationTimer?.cancel();
     _pageController.dispose();
     WakelockPlus.disable();
     super.dispose();
@@ -300,14 +365,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _wakeWord.setDictating(
       widget.client.daemonState == DaemonState.recording,
     );
-    if (_dictatingOnPhone &&
-        widget.client.daemonState != DaemonState.recording) {
-      // il PC ha chiuso la dettatura per conto suo (rete di sicurezza sulla
-      // durata, o un altro telefono): la raccolta va chiusa comunque, senza
-      // consegnare un testo che nessuno aspetta piu'
-      setState(() => _dictatingOnPhone = false);
-      _wakeWord.stopCollecting();
-    }
+    _trackPhoneDictationSession();
     _trackPhoneMicSession();
     // la connessione puo' essere appena caduta o tornata: l'ascolto sul
     // telefono va spento e riacceso di conseguenza
@@ -721,10 +779,15 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// Se sia il telefono a doversi occupare della trascrizione: succede quando
   /// il PC non puo' usare la GPU, dove Whisper impiega all'incirca il tempo
-  /// reale. Il riconoscimento del telefono e' immediato, a costo di una
-  /// trascrizione un po' piu' grezza.
-  bool get _phoneShouldTranscribe =>
-      widget.client.pcTranscriptionIsSlow && !_wakeWord.unavailable;
+  /// reale, oppure quando l'utente lo ha scelto dalle impostazioni per
+  /// lasciare libera la scheda grafica (vedi [phoneTranscriptionWanted]). Il
+  /// riconoscimento del telefono e' immediato, a costo di una trascrizione un
+  /// po' piu' grezza.
+  bool get _phoneShouldTranscribe => phoneTranscriptionWanted(
+        pcTranscriptionIsSlow: widget.client.pcTranscriptionIsSlow,
+        chosenByUser: _phoneTranscription,
+        recognizerUnavailable: _wakeWord.unavailable,
+      );
 
   /// Se a registrare deve essere il microfono del telefono, lasciando la
   /// trascrizione al PC. Non vale quando e' il telefono stesso a trascrivere:
@@ -762,9 +825,20 @@ class _HomeScreenState extends State<HomeScreen> {
       byVoice ? client.pressButtonByVoice(button.id) : client.pressButton(button.id);
       return;
     }
+    debugPrint('DICT: dettatura mode B avviata (pulsante ${button.id}, '
+        'byVoice=$byVoice, connecting=${client.status})');
     setState(() => _dictatingOnPhone = true);
+    _phoneDictationSince = DateTime.now();
+    _phoneDictationStarted = false;
     client.pressButtonTranscribedByPhone(button.id, byVoice: byVoice);
     await _wakeWord.startCollecting();
+    // se il demone non risponde, la raccolta non deve restare aperta per
+    // sempre anche senza messaggi: si ricontrolla dopo la grace (vedi
+    // [phoneDictationShouldClose])
+    _phoneDictationTimer?.cancel();
+    _phoneDictationTimer = Timer(_phoneDictationGrace, () {
+      if (mounted) _trackPhoneDictationSession();
+    });
   }
 
   /// Apre il microfono del telefono per la dettatura. False se non ci si e'
@@ -836,12 +910,47 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_phoneMicStarted || expired) _stopPhoneMicrophone();
   }
 
+  /// Chiude la raccolta di una dettatura trascritta dal telefono quando il
+  /// PC non la sta piu' accogliendo (vedi [phoneDictationShouldClose]): il
+  /// PC l'ha finita per conto suo, la connessione e' caduta, oppure il
+  /// comando e' stato ignorato perche' il demone era occupato. In tutti e
+  /// tre i casi il testo raccolto non ha nessuna destinazione.
+  void _trackPhoneDictationSession() {
+    if (!_dictatingOnPhone) return;
+    final recording = widget.client.daemonState == DaemonState.recording;
+    if (!phoneDictationShouldClose(
+      recording: recording,
+      started: _phoneDictationStarted,
+      disconnected: widget.client.status != ConnectionStatus.connected,
+      tappedAt: _phoneDictationSince,
+      grace: _phoneDictationGrace,
+    )) {
+      if (recording) _phoneDictationStarted = true;
+      return;
+    }
+    _phoneDictationTimer?.cancel();
+    _phoneDictationTimer = null;
+    debugPrint('DICT: raccolta chiusa dal tracking '
+        '(started=$_phoneDictationStarted, '
+        'disconnected=${widget.client.status != ConnectionStatus.connected}, '
+        'daemonState=${widget.client.daemonState})');
+    setState(() => _dictatingOnPhone = false);
+    _wakeWord.stopCollecting();
+    _phoneDictationSince = null;
+    _phoneDictationStarted = false;
+  }
+
   /// Chiude la dettatura trascritta dal telefono e consegna il testo al PC,
   /// che lo incolla come se l'avesse trascritto lui.
   Future<void> _finishPhoneDictation() async {
     if (!_dictatingOnPhone) return;
     setState(() => _dictatingOnPhone = false);
+    _phoneDictationTimer?.cancel();
+    _phoneDictationTimer = null;
+    _phoneDictationSince = null;
+    _phoneDictationStarted = false;
     final testo = await _wakeWord.stopCollecting();
+    debugPrint('DICT: consegna al PC "$testo"');
     widget.client.sendDictatedText(testo);
   }
 

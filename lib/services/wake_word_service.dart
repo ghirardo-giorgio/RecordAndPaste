@@ -28,6 +28,32 @@ const _sessionDuration = Duration(minutes: 10);
 /// volte. Stesso ruolo di WAKE_COOLDOWN_SECONDS in daemon.py.
 const _cooldown = Duration(milliseconds: 2500);
 
+/// Quanto a lungo, durante la raccolta del testo dettato, la sessione puo'
+/// restare senza consegnare nessun risultato prima che si sospetti che sia
+/// morta in silenzio. Il riconoscitore di Android a volte si chiude senza
+/// lasciare tracce: nessun errore, nessuno stato, e la dettatura resterebbe
+/// ferma alla prima parola per i dieci minuti di [_sessionDuration] che
+/// occorrerebbero per accorgersene. Con una pausa di riflessione lunga si
+/// riapre la sessione lo stesso: il testo sentito resta da parte (vedi
+/// [_onStatus]), si perde al piu' qualche parola detta durante la riapertura.
+const _collectSilenceLimit = Duration(seconds: 8);
+
+/// Quanto aspettarsi il risultato finale dopo la chiusura della sessione
+/// (vedi [stopCollecting]). Il plugin lo sintetizza dall'ultimo parziale
+/// entro il suo finalTimeout (500 ms qui, vedi [_ensureReady]): questa
+/// attesa copre quel tempo.
+const _stopGrace = Duration(milliseconds: 700);
+
+/// Quanto tenere viva la sessione dopo il tocco di stop, per lasciare
+/// arrivare come risultati parziali le ultime parole pronunciate poco prima.
+/// Il riconoscitore le consegna con qualche centinaia di millisecondi di
+/// ritardo, e dopo lo stopListening() il riconoscitore nativo non consegna
+/// nessun risultato finale: chiude e basta, buttando l'audio in coda (i log
+/// del telefono non mostrano nulla nei 1500 ms dopo lo stop). Senza questa
+/// coda le ultime parole vengono sempre tagliate: e' l'attesa della coda,
+/// non l'attesa del finale, a recuperarle.
+const _tailDelay = Duration(milliseconds: 800);
+
 /// Ascolta il microfono del telefono e segnala quando sente una delle due
 /// frasi di attivazione, cosi' la dettatura si avvia e si ferma senza toccare
 /// il pulsante.
@@ -92,6 +118,20 @@ class WakeWordService extends ChangeNotifier {
   /// la fine restano udibili: sono gli unici momenti in cui dicono qualcosa.
   bool silenceBeeps = true;
 
+  /// Silenzio oltre il quale, durante la raccolta, si riapre la sessione di
+  /// riconoscimento (vedi [_collectSilenceLimit]). Public per i test: possono
+  /// valerci [Duration] molto piu' corte.
+  Duration collectSilenceLimit = _collectSilenceLimit;
+
+  /// Attesa del risultato finale dopo lo stop (vedi [_stopGrace]). Public per
+  /// i test: possono valerci [Duration] molto piu' corte.
+  Duration stopGrace = _stopGrace;
+
+  /// Attesa della "coda" di riconoscimento dopo il tocco di stop (vedi
+  /// [_tailDelay]). Public per i test: possono valerci [Duration] molto piu'
+  /// corte.
+  Duration tailDelay = _tailDelay;
+
   bool _enabled = false;
   bool _listening = false;
   bool _initialized = false;
@@ -99,6 +139,14 @@ class WakeWordService extends ChangeNotifier {
   bool _dictating = false;
   DateTime _mutedUntil = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _restartTimer;
+  Timer? _collectWatchdog;
+  Timer? _listenVerifyTimer;
+  int _listenVerifyFailures = 0;
+
+  /// Completa quando arriva il risultato finale della sessione che si sta
+  /// chiudendo (vedi [stopCollecting]): finche' non completa, la raccolta
+  /// resta "attiva", cosi' quel risultato non viene scartato.
+  Completer<void>? _finalResultWaiter;
 
   /// Se il servizio sta ascoltando davvero (non basta che sia acceso: puo'
   /// essere in pausa fra una sessione e l'altra).
@@ -141,17 +189,45 @@ class WakeWordService extends ChangeNotifier {
     _collecting = true;
     _collectedBase = '';
     _collectedCurrent = '';
+    _listenVerifyFailures = 0;
+    debugPrint('DICT: start collecting (enabled=$_enabled '
+        'unavailable=$_unavailable)');
     // i segnali acustici tornano udibili: qui la dettatura sta partendo
     // davvero, ed e' il momento in cui servono
     await setDictating(true);
     if (!await _ensureReady()) return;
     await _stopListening();
     await _startListening();
+    // anche se la sessione era gia' aperta (l'attivazione era accesa) la
+    // raccolta merita la stessa rete di sicurezza
+    _armCollectWatchdog();
   }
 
   /// Chiude la raccolta e restituisce il testo sentito.
+  ///
+  /// La chiusura della sessione non e' la fine del riconoscimento: il
+  /// riconoscitore nativo continua a processare l'audio gia' sentito e
+  /// consegna il risultato finale poco dopo lo stop, e l'ultima parola
+  /// pronunciata spesso compare solo li' (i parziali arrivano in ritardo).
+  /// Si aspetta quindi quel risultato — o [stopGrace], se non arriva — prima
+  /// di leggere il testo, altrimenti l'ultima parola viene tagliata.
   Future<String> stopCollecting() async {
+    // Le ultime parole pronunciate poco prima del tocco sono ancora nel
+    // buffer del riconoscitore: i parziali arrivano in ritardo, e dopo lo
+    // stopListening() il nativo non consegna nessun finale. Si tiene viva la
+    // sessione per [tailDelay] per lasciare arrivare quelli in coda, poi si
+    // chiude e si aspetta il risultato finale (vedi [_tailDelay]).
+    debugPrint('DICT: stop richiesto, si lascia arrivare la coda di '
+        'riconoscimento');
+    await Future<void>.delayed(tailDelay);
+    debugPrint('DICT: stop collecting, si aspetta il risultato finale');
+    final waiter = Completer<void>();
+    _finalResultWaiter = waiter;
+    await _stopListening();
+    await waiter.future.timeout(stopGrace, onTimeout: () {});
+    _finalResultWaiter = null;
     final testo = collectedText;
+    debugPrint('DICT: stop collecting, testo consegnato="$testo"');
     _collecting = false;
     _collectedBase = '';
     _collectedCurrent = '';
@@ -191,13 +267,25 @@ class WakeWordService extends ChangeNotifier {
     }
     final available = await _speech.initialize(
       onStatus: _onStatus,
-      onError: (_) => _scheduleRestart(),
-      // il riconoscitore continua a servire anche quando l'app perde il
-      // fuoco per un istante (es. una notifica): non vale la pena spegnerlo
+      onError: (error) {
+        debugPrint('DICT: errore riconoscitore: $error');
+        _scheduleRestart();
+      },
+      // Il riconoscitore continua a servire anche quando l'app perde il
+      // fuoco per un istante (es. una notifica): non vale la pena spegnerlo.
+      //
+      // finalTimeout e' il tempo che il plugin concede al risultato finale
+      // prima di sintetizzarlo dall'ultimo parziale. Dopo lo stopListening()
+      // il riconoscitore nativo non consegna il suo finale (i log del
+      // telefono non mostrano nulla nei 1500 ms dopo lo stop), quindi questa
+      // sintesi e' l'unico finale affidabile su cui [stopCollecting] possa
+      // aspettare; la coda di [_tailDelay] fa si' che l'ultimo parziale
+      // contenga gia' le ultime parole pronunciate.
       finalTimeout: const Duration(milliseconds: 500),
     );
     _initialized = true;
     _unavailable = !available;
+    debugPrint('DICT: riconoscitore inizializzato: $available');
     notifyListeners();
     return available;
   }
@@ -233,14 +321,57 @@ class WakeWordService extends ChangeNotifier {
       );
       _listening = true;
       notifyListeners();
-    } catch (_) {
+      if (_collecting) _armCollectWatchdog();
+      _verifySessionStarted();
+    } catch (error) {
+      debugPrint('DICT: listen fallito: $error');
       _scheduleRestart();
     }
+  }
+
+  /// Controlla che la sessione sia davvero partita. Il riconoscitore nativo
+  /// puo' rifiutare in silenzio (crede ancora di essere in ascolto: la
+  /// chiusura di una sessione precedente puo' restare in sospeso per i dieci
+  /// minuti di [_sessionDuration]), e in quel caso non arrivano ne' risultati
+  /// ne' stati: l'app crederebbe di ascoltare nel vuoto. Dopo 700 ms lo stato
+  /// del plugin e' affidabile: se non c'è nessuna sessione, si riprova.
+  void _verifySessionStarted() {
+    _listenVerifyTimer?.cancel();
+    _listenVerifyTimer = Timer(const Duration(milliseconds: 700), () async {
+      if (!(_enabled || _collecting)) return;
+      final viva = _speech.isListening;
+      debugPrint('DICT: verifica sessione, viva=$viva '
+          '(tentativo ${_listenVerifyFailures + 1})');
+      if (viva) {
+        _listenVerifyFailures = 0;
+        return;
+      }
+      _listenVerifyFailures++;
+      if (_listenVerifyFailures > 3) {
+        debugPrint('DICT: sessione mai partita dopo $_listenVerifyFailures '
+            'tentativi: si smette di riprovare');
+        return;
+      }
+      // la sessione non c'e': si recupera come dopo una chiusura, mettendo
+      // da parte quello che c'e' (se c'e') per non perderlo
+      if (_collecting && _collectedCurrent.trim().isNotEmpty) {
+        _collectedBase = collectedText;
+        _collectedCurrent = '';
+      }
+      _listening = false;
+      notifyListeners();
+      await _stopListening();
+      _scheduleRestart();
+    });
   }
 
   Future<void> _stopListening() async {
     _restartTimer?.cancel();
     _restartTimer = null;
+    _collectWatchdog?.cancel();
+    _collectWatchdog = null;
+    _listenVerifyTimer?.cancel();
+    _listenVerifyTimer = null;
     _listening = false;
     try {
       await _speech.stop();
@@ -253,11 +384,19 @@ class WakeWordService extends ChangeNotifier {
   void _onStatus(String status) {
     // "done"/"notListening": la sessione si e' chiusa da sola, va riaperta
     if (status == 'done' || status == 'notListening') {
+      debugPrint('DICT: stato "$status", la sessione si è chiusa '
+          '(collecting=$_collecting, sentito="$lastHeard")');
       _listening = false;
-      if (_collecting && _collectedCurrent.trim().isNotEmpty) {
+      if (_collecting &&
+          _finalResultWaiter == null &&
+          _collectedCurrent.trim().isNotEmpty) {
         // la sessione puo' chiudersi in mezzo a una dettatura lunga: quello
         // che aveva sentito va messo da parte, altrimenti la riapertura lo
-        // farebbe ripartire da zero e il testo andrebbe perso
+        // farebbe ripartire da zero e il testo andrebbe perso.
+        // Durante la grace di [stopCollecting] no: il risultato finale di
+        // quella stessa sessione e' in arrivo e riporta tutto quello che era
+        // stato detto, quindi va a sostituire l'ultimo parziale, non ad
+        // affianarlo.
         _collectedBase = collectedText;
         _collectedCurrent = '';
       }
@@ -278,17 +417,59 @@ class WakeWordService extends ChangeNotifier {
     });
   }
 
+  /// Riporta in gioco il watchdog della raccolta: ogni risultato consegnato
+  /// dal riconoscitore lo rimette a zero, e se scatta senza che sia arrivato
+  /// niente per [collectSilenceLimit] la sessione si chiude e se ne riapre
+  /// una (vedi [_collectSilenceLimit]).
+  void _armCollectWatchdog() {
+    _collectWatchdog?.cancel();
+    _collectWatchdog = null;
+    if (!_collecting) return;
+    _collectWatchdog = Timer(collectSilenceLimit, () {
+      _collectWatchdog = null;
+      if (!_collecting) return;
+      // nessun risultato da un bel po': la sessione e' probabilmente morta
+      // in silenzio. Chiudendo, quello che e' stato sentito resta da parte
+      // per via di [_onStatus], e la riapertura passa da [_scheduleRestart].
+      debugPrint('DICT: watchdog scattato senza risultati per '
+          '$collectSilenceLimit, si riapre la sessione '
+          '(sentito="$lastHeard")');
+      unawaited(_stopListening().then((_) => _scheduleRestart()));
+    });
+  }
+
   void _onResult(SpeechRecognitionResult result) {
-    if (!_enabled) return;
+    // Con l'attivazione vocale spenta l'unico ascolto possibile e' la
+    // raccolta del testo dettato (vedi startCollecting): anche qui quello
+    // che si sente e' testo da consegnare, non solo una frase da cercare.
+    if (!_enabled && !_collecting) return;
+    // il riconoscitore ha risposto: la sessione in corso e' viva, il watchdog
+    // ricomincia da capo (anche un risultato vuoto e' una risposta)
+    if (_collecting) _armCollectWatchdog();
     final heard = result.recognizedWords;
     if (heard.isEmpty) return;
-    if (heard != lastHeard) {
+    final paroleNuove = heard != lastHeard;
+    if (paroleNuove) {
       lastHeard = heard;
       notifyListeners();
     }
     if (_collecting) {
       // sta trascrivendo il telefono: tutto quello che sente e' testo dettato
-      _collectedCurrent = heard;
+      debugPrint('DICT: sentito "$heard" (finale=${result.finalResult})');
+      // Il risultato finale della sessione in chiusura e' l'ultima cosa che
+      // arriva dopo lo stop (vedi [stopCollecting]): quando arriva, anche se
+      // non porta parole nuove, l'attesa puo' terminare.
+      final waiter = _finalResultWaiter;
+      if (result.finalResult && waiter != null && !waiter.isCompleted) {
+        waiter.complete();
+      }
+      // Un finale identico all'ultimo parziale non porta parole nuove:
+      // quello parziale o e' ancora in [_collectedCurrent], oppure
+      // [_onStatus] lo ha gia' messo da parte alla chiusura della sessione —
+      // riassegnarlo qui lo duplicherebbe.
+      if (paroleNuove || !result.finalResult) {
+        _collectedCurrent = heard;
+      }
     }
     if (DateTime.now().isBefore(_mutedUntil)) return;
     if (dictationInProgress()) {
@@ -328,6 +509,15 @@ class WakeWordService extends ChangeNotifier {
   void dispose() {
     _restartTimer?.cancel();
     _restartTimer = null;
+    _collectWatchdog?.cancel();
+    _collectWatchdog = null;
+    _listenVerifyTimer?.cancel();
+    _listenVerifyTimer = null;
+    // una [stopCollecting] in attesa del risultato finale non deve restare
+    // appesa alla grace dopo la morte del servizio
+    final waiter = _finalResultWaiter;
+    _finalResultWaiter = null;
+    if (waiter != null && !waiter.isCompleted) waiter.complete();
     _enabled = false;
     // il telefono non va lasciato muto: e' la prima cosa da rimettere a posto
     SystemSounds.unmute();
